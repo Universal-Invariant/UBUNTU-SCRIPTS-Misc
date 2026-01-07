@@ -1,0 +1,9 @@
+#!/bin/bash
+set -e
+
+# Combine both commands into a single pkexec call
+pkexec sh -c "/usr/sbin/grub-reboot 'Windows Boot Manager (on /dev/nvme0n1p1)' && /usr/bin/systemctl reboot"
+
+# make sure to add `main ALL=(ALL) NOPASSWD: /home/main/bin/boot_into_windows, /usr/sbin/grub-probe, /usr/bin/grub-editenv, /usr/sbin/grub-reboot` to sudoers
+# run with absolute path since sudo will run root scripts.
+#/usr/sbin/grub-reboot 'Windows Boot Manager (on /dev/nvme0n1p1)'

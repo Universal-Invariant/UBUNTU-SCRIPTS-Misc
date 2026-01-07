@@ -1,0 +1,105 @@
+#!/bin/bash
+
+# Script: mktemp_with_date
+# Purpose: Wrapper for mktemp that adds a date suffix to the generated filename
+#          Supports most mktemp options by passing them through.
+
+show_help() {
+  cat <<EOF
+Usage: $0 [OPTIONS] [TEMPLATE]
+
+Create a temporary file or directory with a date/time suffix,
+using mktemp for security and location handling.
+
+OPTIONS:
+    -d, --directory     Create a temporary directory.
+    -u, --dry-run       Do not create anything; merely print a name.
+    -q, --quiet         Suppress diagnostics.
+    --suffix=SUFF       Append SUFF to TEMPLATE. If SUFF does not start with a
+                        dot, one is appended automatically. (Note: This works with mktemp's logic)
+    --tmpdir[=DIR]      Use DIR as temporary directory. The default is either
+                        \$TMPDIR or /tmp; if DIR is unspecified, use \$TMPDIR.
+    -p DIR              Use DIR as temporary directory (equivalent to --tmpdir=DIR).
+    --help              Display this help and exit.
+    --version           Output version information and exit.
+
+EXAMPLES:
+    $0 --date                     # Create a temp file with date in default location
+    $0 -d --date                  # Create a temp directory with date
+    $0 --tmpdir=/custom/tmp --date # Create a temp file with date in /custom/tmp
+    $0 --date /tmp/myapp_XXXXXX.log # Create with custom template and date
+
+NOTE:
+    This script calls 'mktemp' internally and then renames the result to add the date.
+    It supports most mktemp options. The '--date' option must be specified *before*
+    standard mktemp options and the template.
+EOF
+}
+
+mktemp_args=()
+add_date_suffix=true
+
+# Parse arguments looking for our custom option first
+while [[ $# -gt 0 ]]; do
+  case $1 in
+  --date)
+    add_date_suffix=true
+    shift
+    ;;
+  --help)
+    show_help
+    exit 0
+    ;;
+  --)
+    # Pass all remaining arguments directly to mktemp
+    mktemp_args+=("$@")
+    break
+    ;;
+  -*)
+    # Add standard mktemp options to the array
+    mktemp_args+=("$1")
+    shift
+    ;;
+  *)
+    # Add non-option arguments (like template) to the array
+    mktemp_args+=("$1")
+    shift
+    ;;
+  esac
+done
+
+if [[ "$add_date_suffix" == true ]]; then
+  # Call mktemp with the provided arguments to get a secure temp file/dir
+  original_temp_path=$(mktemp "${mktemp_args[@]}")
+  mktemp_exit_code=$?
+
+  if [[ $mktemp_exit_code -ne 0 ]]; then
+    # mktemp failed, exit with its exit code
+    exit $mktemp_exit_code
+  fi
+
+  # Get the directory, base name, and extension from the original path
+  temp_dir=$(dirname "$original_temp_path")
+  temp_base=$(basename "$original_temp_path")
+  # Extract potential extension (everything after the last dot, if any)
+  temp_ext=""
+  if [[ "$temp_base" == *.* ]]; then
+    temp_ext=".${temp_base##*.}"
+    temp_base="${temp_base%.*}" # Remove extension from base
+  fi
+
+  # Generate the date-time string
+  datetime=$(date +%Y%m%d_%H%M%S)
+
+  # Construct the new path with date
+  new_temp_path="$temp_dir/${temp_base}_${datetime}${temp_ext}"
+
+  # Rename the original secure temp file/dir to the new name with date
+  mv "$original_temp_path" "$new_temp_path"
+
+  # Output the new path
+  echo "$new_temp_path"
+else
+  # If --date wasn't specified, just call mktemp directly with the arguments
+  mktemp "${mktemp_args[@]}"
+fi

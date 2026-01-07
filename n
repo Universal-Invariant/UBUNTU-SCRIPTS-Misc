@@ -1,0 +1,68 @@
+#!/bin/bash
+
+# Start wezterm processes
+#wezterm cli spawn
+#wezterm cli spawn -- pwsh  # Assuming pwsh is available in PATH, adjust path if needed
+#wezterm cli activate-tab --tab-index 0
+
+# ================= PROFILE LIST =================
+PROFILES=(
+  "Lazy"
+  "Kickstart"
+  "AstroNvim"
+  "Minimal"
+  "Coding"
+  "Writing"
+)
+
+PROFILE_COUNT=${#PROFILES[@]}
+
+echo "---- profile $NVIM_PROFILE"
+
+# Default: first profile
+if [ -z "$NVIM_PROFILE" ]; then
+  export NVIM_PROFILE="Lazy"
+  # export NVIM_PROFILE="Kickstart"
+  # export NVIM_PROFILE="AstroNvim"
+  echo "No profile set, defaulting to $NVIM_PROFILE"
+else
+  echo "Found profile $NVIM_PROFILE"
+fi
+
+# Main Loop
+while true; do
+  echo "================================================="
+  echo "Starting Neovim with profile: $NVIM_PROFILE"
+  echo "================================================="
+
+  export NVIM_APPNAME="nvim"
+  nvim "$@"
+  EXIT_CODE=$?
+
+  if [ $EXIT_CODE -le 0 ]; then
+    break
+  elif [ $EXIT_CODE -eq 1 ]; then
+    continue
+  elif [ $EXIT_CODE -ge 10 ]; then
+    TARGET_INDEX=$((EXIT_CODE - 10))
+    if [ $TARGET_INDEX -le $PROFILE_COUNT ] && [ $TARGET_INDEX -ge 1 ]; then
+      # Convert 1-based index to 0-based for array access
+      ARRAY_INDEX=$((TARGET_INDEX - 1))
+      if [ $ARRAY_INDEX -lt ${#PROFILES[@]} ]; then
+        export NVIM_PROFILE="${PROFILES[ARRAY_INDEX]}"
+        # Export to environment for future sessions (similar to setx)
+        export NVIM_PROFILE
+        continue
+      fi
+    fi
+    echo "Invalid profile index: $TARGET_INDEX (must be 1-$PROFILE_COUNT)"
+    break
+  else
+    break
+  fi
+done
+
+echo
+echo "Exiting Neovim Launcher..."
+unset NVIM_APPNAME
+# The NVIM_PROFILE will persist in this shell session due to 'export'

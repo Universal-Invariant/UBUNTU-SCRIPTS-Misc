@@ -1,0 +1,110 @@
+#!/bin/bash
+
+# Script: search_for_desktop
+# Purpose: Find .desktop files, search them, and optionally add to desktop
+# Requires: add_desktop in PATH or script directory
+
+set -e # Exit on any error
+
+SCRIPT_DIR="$HOME/bin"
+ADD_DESKTOP_ICON_SCRIPT="add_existing_desktop"
+
+# Check if the helper script exists
+if [[ ! -f "$SCRIPT_DIR/$ADD_DESKTOP_ICON_SCRIPT" ]] && ! command -v "$ADD_DESKTOP_ICON_SCRIPT" >/dev/null 2>&1; then
+  echo "Error: Helper script '$ADD_DESKTOP_ICON_SCRIPT' not found in script directory or PATH."
+  exit 1
+fi
+
+# Define common directories
+COMMON_DIRS=(
+  "/usr/share/applications"
+  "/var/lib/flatpak/exports/share/applications"
+  "/var/lib/snapd/desktop/applications"
+  "$HOME/.local/share/applications"
+  # Add more if needed, e.g., ~/.local/share/flatpak/exports/share/applications
+)
+
+# Function to list all .desktop files
+list_desktop_files() {
+  for dir in "${COMMON_DIRS[@]}"; do
+    if [[ -d "$dir" ]]; then
+      find "$dir" -maxdepth 1 -type f -name "*.desktop" 2>/dev/null
+    fi
+  done
+}
+
+echo "Scanning for .desktop files in common directories..."
+ALL_DESKTOP_FILES=$(list_desktop_files)
+
+if [[ -z "$ALL_DESKTOP_FILES" ]]; then
+  echo "No .desktop files found in common directories."
+  exit 0
+fi
+
+echo "Found $(echo "$ALL_DESKTOP_FILES" | wc -l) .desktop files."
+
+SEARCH_TERM=""
+if [[ $# -gt 0 ]]; then
+  SEARCH_TERM="$1"
+  echo "Using provided search term: '$SEARCH_TERM'"
+fi
+
+SELECTED_FILE=""
+
+if command -v fzf >/dev/null 2>&1; then
+  echo "Using fzf for selection..."
+  if [[ -n "$SEARCH_TERM" ]]; then
+    # Filter the list with grep first, then pass to fzf
+    SELECTED_FILE=$(echo "$ALL_DESKTOP_FILES" | grep -i "$SEARCH_TERM" | fzf --prompt="Select .desktop file to add to desktop (filtered by '$SEARCH_TERM'): " --height=40% --layout=reverse --info=inline)
+  else
+    # Pass the full list to fzf
+    SELECTED_FILE=$(echo "$ALL_DESKTOP_FILES" | fzf --prompt="Select .desktop file to add to desktop: " --height=40% --layout=reverse --info=inline)
+  fi
+else
+  echo "fzf not found. Using grep for filtering (no interactive selection)."
+  if [[ -n "$SEARCH_TERM" ]]; then
+    # Use grep to filter and show results
+    FILTERED_FILES=$(echo "$ALL_DESKTOP_FILES" | grep -i "$SEARCH_TERM")
+    if [[ -n "$FILTERED_FILES" ]]; then
+      echo "Filtered results:"
+      echo "$FILTERED_FILES"
+      echo ""
+      # For grep, just pick the first match if any
+      SELECTED_FILE=$(echo "$FILTERED_FILES" | head -n 1)
+      read -p "Add the first result ($SELECTED_FILE) to the desktop? (y/N): " -n 1 -r
+      echo
+      if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+        echo "Cancelled."
+        exit 0
+      fi
+    else
+      echo "No matches found for '$SEARCH_TERM'."
+      exit 0
+    fi
+  else
+    echo "Please provide a search term when fzf is not available."
+    echo "Usage: $0 <search_term>"
+    exit 1
+  fi
+fi
+
+if [[ -n "$SELECTED_FILE" ]]; then
+  echo "Selected file: $SELECTED_FILE"
+  if [[ -f "$SELECTED_FILE" ]]; then
+    # Determine the path to the helper script
+    if [[ -f "$SCRIPT_DIR/$ADD_DESKTOP_ICON_SCRIPT" ]]; then
+      HELPER_SCRIPT_PATH="$SCRIPT_DIR/$ADD_DESKTOP_ICON_SCRIPT"
+    else
+      # It must be in PATH
+      HELPER_SCRIPT_PATH="$ADD_DESKTOP_ICON_SCRIPT"
+    fi
+
+    echo "Adding to desktop..."
+    "$HELPER_SCRIPT_PATH" "$SELECTED_FILE"
+  else
+    echo "Error: Selected file does not exist: $SELECTED_FILE"
+    exit 1
+  fi
+else
+  echo "No file selected."
+fi

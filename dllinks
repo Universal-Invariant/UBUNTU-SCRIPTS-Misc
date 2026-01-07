@@ -1,0 +1,263 @@
+#!/bin/bash
+
+# Script: dllinks
+# Purpose: Download links from a file using yt-dlp via opera-proxy,
+#          after filtering non-matching links using checklinks.
+
+set -e # Exit on any error
+
+show_help() {
+  cat <<EOF
+Usage: $0 [OPTIONS] [input_file]
+
+Downloads links from an input file using yt-dlp via opera-proxy.
+First, filters the input file to get only links that do not match existing files
+using the 'checklinks' script.
+
+OPTIONS:
+    -t, --terminal         Launch opera-proxy in a new terminal window (optional).
+    -f, --fixed            Use fixed download subdirectory in the current folder
+    -h, --help             Show this help message.
+
+ARGUMENTS:
+    input_file              File containing links to process.
+                            If omitted, tries 'links.txt'.
+
+EXAMPLES:
+    # Use default files, opera-proxy in background
+    $0
+
+    # Use default files, opera-proxy in new terminal
+    $0 --terminal
+
+    # Specify an input file, opera-proxy in background
+    $0 /path/to/my_links.txt
+
+    # Specify an input file, opera-proxy in new terminal
+    $0 --terminal /path/to/my_links.txt
+
+NOTES:
+    - Requires 'checklinks' script to be available in PATH.
+    - Requires 'yt-dlp' to be available in PATH.
+    - Requires 'opera-proxy' executable to be available in PATH.
+    - Assumes 'opera-proxy' listens on 127.0.0.1:18080.
+EOF
+}
+
+INPUT_FILE=""
+LAUNCH_IN_TERMINAL=false # Default behavior: run in background
+
+# Parse command line arguments
+while [[ $# -gt 0 ]]; do
+  case $1 in
+  -t | --terminal)
+    LAUNCH_IN_TERMINAL=true
+    shift
+    ;;
+  -f | --fixed)
+    if [[ -n "$2" ]]; then
+      DOWNLOAD_DIR="$2"
+      shift 2
+    else
+      DOWNLOAD_DIR="downloaded_links"
+      shift
+    fi
+    ;;
+  -d | --checkdir) # Add the new option
+    # Check if there's an argument following -d/--checkdir
+    if [[ -n "$2" ]]; then
+      TARGET_DIR="$2" # Assign the next argument as the directory
+      shift 2         # Shift twice to remove both -d and its argument
+    else
+      echo "Error: Option $1 requires an argument (the directory to check against)." >&2
+      show_help
+      exit 1
+    fi
+    ;;
+  -h | --help)
+    show_help
+    exit 0
+    ;;
+  -*)
+    echo "Error: Unknown option $1" >&2
+    show_help
+    exit 1
+    ;;
+  *)
+    if [[ -z "$INPUT_FILE" ]]; then
+      INPUT_FILE="$1"
+    else
+      echo "Error: Unexpected argument: $1" >&2
+      show_help
+      exit 1
+    fi
+    shift
+    ;;
+  esac
+done
+
+# Determine input file if not provided
+if [[ -z "$INPUT_FILE" ]]; then
+  if [[ -f "links.txt" ]]; then
+    echo "links.txt"
+    INPUT_FILE="links.txt"
+  elif [[ -f "/media/Data/Temp/ph.ytlinks.txt" ]]; then
+    echo "Using /media/Data/Temp/ph.ytlinks.txt"
+    INPUT_FILE="/media/Data/Temp/ph.ytlinks.txt"
+  else
+    echo "Error: No default input file found (links.txt)." >&2
+    show_help
+    exit 1
+  fi
+fi
+
+if [[ -z "$DOWNLOAD_DIR" ]]; then
+  DOWNLOAD_DIR=$(mktemp_with_date -d --tmpdir=/media/ramdisk)
+else
+  if [[ ! -d $DOWNLOAD_DIR ]]; then
+    mkdir "$DOWNLOAD_DIR"
+  fi
+fi
+
+# Validate input file exists
+if [[ ! -f "$INPUT_FILE" ]]; then
+  echo "Error: Input file '$INPUT_FILE' not found." >&2
+  exit 1
+fi
+
+# Define output file for filtered links (temporary)
+OUTPUT_FILE=$(mktemp_with_date)
+# Define a temporary directory for downloads (optional, can use current dir)
+
+TARGET_DIR="/media/Data/Temp"
+
+echo "Starting opera-proxy..."
+
+# Terminate any existing opera-proxy processes
+# Use pkill which is generally available
+pkill -f opera-proxy || true
+
+# --- LAUNCH OPERA-PROXY ---
+OPERA_PROXY="/home/main/Apps/Bin/opera-proxy"
+
+# Check if the proxy command exists
+if ! command -v "$OPERA_PROXY" >/dev/null 2>&1; then
+  # Also check if the file exists directly
+  if [[ ! -f "$OPERA_PROXY" ]]; then
+    echo "Error: Opera-proxy executable '$OPERA_PROXY' not found in PATH or as a direct file." >&2
+    # Cleanup
+    rm -f "$OUTPUT_FILE"
+    #rm -rf "$DOWNLOAD_DIR"
+    exit 1
+  fi
+  # If it exists as a file but not in PATH, we'll use the direct path
+  OPERA_PROXY_CMD="$OPERA_PROXY"
+else
+  # It's in PATH
+  OPERA_PROXY_CMD="opera-proxy" # <--- CORRECTED: Use OPERA_PROXY_CMD here
+fi
+
+if [[ "$LAUNCH_IN_TERMINAL" == true ]]; then
+  # --- LAUNCH OPERA-PROXY IN NEW TERMINAL ---
+  # Determine the terminal command based on common emulators.
+  TERMINAL_CMD=""
+
+  # Check for common terminal emulators
+  if command -v wezterm >/dev/null 2>&1; then
+    TERMINAL_CMD="wezterm start --"
+  elif command -v gnome-terminal >/dev/null 2>&1; then
+    TERMINAL_CMD="gnome-terminal --"
+  elif command -v konsole >/dev/null 2>&1; then
+    TERMINAL_CMD="konsole -e"
+  elif command -v xterm >/dev/null 2>&1; then
+    TERMINAL_CMD="xterm -e"
+  elif command -v alacritty >/dev/null 2>&1; then
+    TERMINAL_CMD="alacritty --command"
+  # Add more terminals if needed
+  else
+    echo "Warning: No common terminal emulator found. Falling back to background launch."
+    LAUNCH_IN_TERMINAL=false # Set flag to false if no terminal found
+  fi
+
+  if [[ -n "$TERMINAL_CMD" ]]; then
+    # Launch opera-proxy in the new terminal
+    # The command might vary slightly depending on the terminal
+    if [[ "$TERMINAL_CMD" == *"wezterm"* ]] || [[ "$TERMINAL_CMD" == *"gnome-terminal"* ]] || [[ "$TERMINAL_CMD" == *"alacritty"* ]]; then
+      $TERMINAL_CMD $OPERA_PROXY_CMD &
+    elif [[ "$TERMINAL_CMD" == *"konsole"* ]] || [[ "$TERMINAL_CMD" == *"xterm"* ]]; then
+      $TERMINAL_CMD $OPERA_PROXY_CMD &
+    else
+      # Fallback for other terminals if needed
+      $TERMINAL_CMD $OPERA_PROXY_CMD &
+    fi
+    # Do NOT capture PID here as the terminal process is the one launched, not opera-proxy directly
+    echo "Launched opera-proxy ($OPERA_PROXY_CMD) in a new terminal window."
+  fi
+  # --- END OPERA-PROXY TERMINAL LAUNCH ---
+else
+  # --- LAUNCH OPERA-PROXY IN BACKGROUND ---
+  echo "Launching opera-proxy ($OPERA_PROXY_CMD) in background..."
+  $OPERA_PROXY_CMD >/dev/null 2>&1 &
+  # Store the PID of the background process
+  OPERA_PID=$!
+  echo "Started opera-proxy with PID: $OPERA_PID (in background)"
+  # --- END OPERA-PROXY BACKGROUND LAUNCH ---
+fi
+# --- END OPERA-PROXY LAUNCH ---
+
+# Wait for opera-proxy to start (8 seconds as in the batch file)
+echo "Waiting for opera-proxy to load (8 seconds)..."
+sleep 8
+
+# Use checklinks to filter the input file
+# Get only lines that did NOT match (non-matched lines)
+echo "Filtering links using checklinks(at $TARGET_DIR)..."
+checklinks "$INPUT_FILE" -d "$TARGET_DIR" -s 49 -n -o nonmatchedlines >"$OUTPUT_FILE"
+
+# Check if the filtered output file is empty
+if [[ ! -s "$OUTPUT_FILE" ]]; then
+  echo "Filtered output file is empty. No links to download."
+  # Cleanup
+  rm -f "$OUTPUT_FILE"
+  #rm -rf "$DOWNLOAD_DIR"
+  # Kill opera-proxy if started by this script in background
+  if [[ -n "$OPERA_PID" ]]; then
+    kill "$OPERA_PID" 2>/dev/null || true
+    echo "Killed background opera-proxy (PID: $OPERA_PID)."
+  fi
+  exit 0
+fi
+
+# Change to the temporary download directory
+cd "$DOWNLOAD_DIR"
+
+# Run yt-dlp with the filtered links file
+echo "Downloading links from '$OUTPUT_FILE'..."
+# Use the same yt-dlp command as the batch file, adjusted for bash syntax
+# Note: %% becomes % in bash for literal percent signs in the output template
+# add -v for verbose
+yt-dlp --ignore-config -o"%(uploader)s - %(title)s [%(id)s].%(ext)s" -f bestvideo+bestaudio/best --windows-filenames --proxy 127.0.0.1:18080 -a "$OUTPUT_FILE"
+
+# Move downloaded files to a desired location if needed (example commented out)
+# Example: move all .mp4 and .mkv files from the temp download dir to a specific directory
+# DEST_DIR="/path/to/destination"
+# mkdir -p "$DEST_DIR"
+# find "$DOWNLOAD_DIR" -maxdepth 1 -type f \( -name "*.mp4" -o -name "*.mkv" \) -exec mv {} "$DEST_DIR/" \;
+
+# Cleanup: Kill opera-proxy (if it was started by this script)
+# Using pkill again is fine, but killing the specific PID is slightly cleaner if you stored it.
+echo "Stopping opera-proxy..."
+pkill -f opera-proxy.exe || pkill -f opera-proxy || true
+if [[ -n "$OPERA_PID" ]]; then
+  # If we launched in background, confirm the specific PID was killed
+  kill "$OPERA_PID" 2>/dev/null || true
+  echo "Attempted to kill background opera-proxy (PID: $OPERA_PID) if still running."
+fi
+echo "Note: If opera-proxy was launched in a separate terminal, it may still be running. Please close the terminal window manually."
+
+# Cleanup temporary files/directories
+echo "Cleaning up temporary files..."
+rm -f "$OUTPUT_FILE"
+#rm -rf "$DOWNLOAD_DIR"
+
+echo "Download script completed."

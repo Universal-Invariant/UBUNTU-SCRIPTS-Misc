@@ -1,0 +1,121 @@
+#!/bin/bash
+
+# Purpose: Find files, search them, and optionally run another script on them
+
+set -e # Exit on any error
+
+SCRIPT_DIR="/home/main/bin"
+SCRIPT_TO_RUN="n"
+
+# Check if the helper script exists
+if [[ ! -f "$SCRIPT_DIR/$SCRIPT_TO_RUN" ]] && ! command -v "$SCRIPT_TO_RUN" >/dev/null 2>&1; then
+  echo "Error: Helper script '$SCRIPT_TO_RUN' not found in script directory or PATH."
+  exit 1
+fi
+
+# Define common directories
+COMMON_DIRS=(
+  "$PWD"
+  # Add more if needed, e.g., ~/.local/share/flatpak/exports/share/applications
+)
+
+# Check for recursive flag
+RECURSIVE=false
+if [[ "$1" == "-r" || "$1" == "--recursive" ]]; then
+  RECURSIVE=true
+  # Shift arguments to remove the recursive flag
+  shift
+fi
+
+# Function to list all files
+list_files() {
+  for dir in "${COMMON_DIRS[@]}"; do
+    if [[ -d "$dir" ]]; then
+      if [[ "$RECURSIVE" == true ]]; then
+        # Recursive search: find files in directory and all subdirectories
+        find "$dir" -type f 2>/dev/null
+      else
+        # Non-recursive search: find files only in the top level of the directory
+        find "$dir" -maxdepth 1 -type f 2>/dev/null
+      fi
+    fi
+  done
+}
+
+echo "Scanning for files in common directories (recursive: $RECURSIVE)..."
+ALL_FILES=$(list_files)
+
+if [[ -z "$ALL_FILES" ]]; then
+  echo "No files found in common directories."
+  exit 0
+fi
+
+echo "Found $(echo "$ALL_FILES" | wc -l) files."
+
+SEARCH_TERM=""
+if [[ $# -gt 0 ]]; then
+  SEARCH_TERM="$1"
+  echo "Using provided search term: '$SEARCH_TERM'"
+fi
+
+SELECTED_FILE=""
+
+if command -v fzf >/dev/null 2>&1; then
+  echo "Using fzf for selection..."
+  if [[ -n "$SEARCH_TERM" ]]; then
+    # Filter the list with grep first, then pass to fzf
+    SELECTED_FILE=$(echo "$ALL_FILES" | grep -i "$SEARCH_TERM" | fzf --prompt="Select file to run script on (filtered by '$SEARCH_TERM', recursive: $RECURSIVE): " --height=40% --layout=reverse --info=inline)
+  else
+    # Pass the full list to fzf
+    SELECTED_FILE=$(echo "$ALL_FILES" | fzf --prompt="Select file to run script on (recursive: $RECURSIVE): " --height=40% --layout=reverse --info=inline)
+  fi
+else
+  echo "fzf not found. Using grep for filtering (no interactive selection)."
+  if [[ -n "$SEARCH_TERM" ]]; then
+    # Use grep to filter and show results
+    FILTERED_FILES=$(echo "$ALL_FILES" | grep -i "$SEARCH_TERM")
+    if [[ -n "$FILTERED_FILES" ]]; then
+      echo "Filtered results:"
+      echo "$FILTERED_FILES"
+      echo ""
+      # For grep, just pick the first match if any
+      SELECTED_FILE=$(echo "$FILTERED_FILES" | head -n 1)
+      read -p "Run script on first result ($SELECTED_FILE)? (y/N): " -n 1 -r
+      echo
+      if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+        echo "Cancelled."
+        exit 0
+      fi
+    else
+      echo "No matches found for '$SEARCH_TERM'."
+      exit 0
+    fi
+  else
+    echo "Please provide a search term when fzf is not available."
+    echo "Usage: $0 [-r|--recursive] [search_term]"
+    echo "  -r, --recursive : Search recursively in subdirectories."
+    echo "  search_term: Term to filter files."
+    exit 1
+  fi
+fi
+
+if [[ -n "$SELECTED_FILE" ]]; then
+  echo "Selected file: $SELECTED_FILE"
+  if [[ -f "$SELECTED_FILE" ]]; then
+    # Determine the path to the helper script
+    if [[ -f "$SCRIPT_DIR/$SCRIPT_TO_RUN" ]]; then
+      HELPER_SCRIPT_PATH="$SCRIPT_DIR/$SCRIPT_TO_RUN"
+    else
+      # It must be in PATH
+      HELPER_SCRIPT_PATH="$SCRIPT_TO_RUN"
+    fi
+
+    echo "Running script with selected file..."
+    "$HELPER_SCRIPT_PATH" "$SELECTED_FILE"
+  else
+    echo "Error: Selected file does not exist: $SELECTED_FILE"
+    exit 1
+  fi
+else
+  echo "No file selected."
+fi

@@ -1,0 +1,84 @@
+#!/bin/bash
+USER_HOME=$(getent passwd $SUDO_USER | cut -d: -f6)
+LOC="diag"
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+  -a | --after)
+    LOC="after"
+    shift
+    ;;
+  -b | --before)
+    LOC="before"
+    shift
+    ;;
+  -s | --sub)
+    LOC="$2"
+    shift
+    ;;
+  esac
+done
+
+LOC="${USER_HOME}/usb-diag/${LOC}"
+LOC+="_$(date +"%Y-%m-%d_%H-%M-%S")"
+echo "Logging diagnostics to $LOC..."
+mkdir -p "$LOC"
+chown $SUDO_UID:$SUDO_GID "$LOC"
+
+lsusb >"$LOC/lsub.txt"
+dmesg >"$LOC/dmesg.txt"
+lsmod >"$LOC/lsmod.txt"
+
+# 1. USB device tree (shows topology, speeds, and device assignments)
+lsusb -t >"$LOC"/lsusb-tree.txt
+
+# 2. Flat list of USB devices with vendor:product IDs
+lsusb >"$LOC"/lsusb.txt
+
+# 3. Kernel messages (focus on USB and sound subsystems)
+dmesg | grep -i -E 'usb|audio|snd|1397|00d4|x18r' >"$LOC"/dmesg-usb-audio.txt
+
+# 4. Full dmesg (in case context is needed later)
+dmesg >"$LOC"/dmesg-full.txt
+
+# 5. ALSA sound cards recognized
+cat /proc/asound/cards >"$LOC"/asound-cards.txt 2>/dev/null || echo "No sound cards" >"$LOC"/asound-cards.txt
+
+# 6. ALSA devices (more detailed)
+cat /proc/asound/devices >"$LOC"/asound-devices.txt 2>/dev/null || echo "No ALSA devices" >"$LOC"/asound-devices.txt
+
+# 7. Check if the device appears in sysfs at all (even if not enumerated)
+find /sys/bus/usb/devices/*/idVendor -exec dirname {} \; | while read dev; do
+  vendor=$(cat "$dev/idVendor" 2>/dev/null)
+  product=$(cat "$dev/idProduct" 2>/dev/null)
+  if [ "$vendor" = "1397" ] && [ "$product" = "00d4" ]; then
+    echo "Found X18R at: $dev"
+    ls -l "$dev" >"$LOC"/sysfs-x18r.txt
+    cat "$dev"/{idVendor,idProduct,bDeviceClass,bDeviceSubClass,bDeviceProtocol,manufacturer,product,authorized} 2>/dev/null >"$LOC"/sysfs-x18r-details.txt
+  fi
+done
+
+# If no X18R found in sysfs, note that
+if [ ! -f "$LOC"/sysfs-x18r.txt ]; then
+  echo "X18R NOT FOUND in /sys/bus/usb/devices" >"$LOC"/sysfs-x18r.txt
+fi
+
+# 8. uhubctl status (all hubs)
+uhubctl >"$LOC"/uhubctl.txt
+
+# 9. USB power/control status for likely ports (e.g., 1-6.3, 2-9.3)
+# Adjust based on your hardware—here we check common suspects
+for port in 1-6.3 2-9.3 1-6/3 2-9/3; do
+  if [ -e "/sys/bus/usb/devices/$port" ]; then
+    echo "=== $port ===" >>"$LOC"/usb-power.txt
+    cat "/sys/bus/usb/devices/$port/power/control" 2>/dev/null >>"$LOC"/usb-power.txt
+    cat "/sys/bus/usb/devices/$port/authorized" 2>/dev/null >>"$LOC"/usb-power.txt
+  fi
+done
+
+# 10. List loaded sound modules
+lsmod | grep snd >"$LOC"/lsmod-snd.txt
+
+# 11. PulseAudio sources/sinks (if used)
+pactl list short sinks >"$LOC"/pactl-sinks.txt 2>/dev/null
+pactl list short sources >>"$LOC"/pactl-sinks.txt 2>/dev/null

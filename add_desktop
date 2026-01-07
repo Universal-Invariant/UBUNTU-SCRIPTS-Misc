@@ -1,0 +1,521 @@
+#!/bin/bash
+
+# Script: add_desktop
+# Purpose: Create desktop entries and optional desktop icons for applications
+
+
+set -e # Exit on any error
+# set -x # Enable command tracing for debugging - remove this line after fixing the icon issue
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Default values
+APP_NAME=""
+APP_EXEC_PATH="" # Only the path to the executable
+APP_ARGS=""      # Arguments to pass to the executable
+APP_ICON=""
+APP_CATEGORIES="Utility;"
+ADD_TO_DESKTOP=false
+REMOVE_ENTRY="" # Initialize as empty string, not "false"
+INTERACTIVE=true
+
+# --- Functions ---
+
+show_help() {
+  cat <<EOF
+Usage: $0 [OPTIONS]
+
+This script creates desktop entries for applications, making them appear in
+the system menu and search (e.g., pressing Super/Windows key). It can also
+place an icon directly on the desktop for quick access.
+
+OPTIONS:
+    -n, --name NAME         Application name (e.g., "My App")
+    -e, --exec PATH         Full path to the executable (e.g., "/opt/myapp/app.AppImage")
+    -a, --args ARGS         Arguments to pass to the executable (e.g., "--no-sandbox --config file.conf")
+    -i, --icon PATH         Full path to the icon file (e.g., "/opt/myapp/icon.png")
+    -c, --categories CATS   Categories (optional, comma-separated, e.g., "AudioVideo;Audio;")
+    --add-to-desktop        Also create a desktop icon file (.desktop) on the desktop
+    --remove NAME           Remove the desktop entry for the specified name
+    -h, --help              Show this help message
+
+EXAMPLES:
+    # Interactive mode
+    $0
+
+    # Non-interactive mode
+    $0 --name "My App" --exec "/opt/myapp/app.AppImage" --args "--no-sandbox" --add-to-desktop
+
+    # Remove an entry
+    $0 --remove "My App"
+
+NOTES:
+    - Desktop entries appear in the application menu and search.
+    - Desktop icons are placed in your Desktop folder (usually ~/Desktop).
+    - Icons should ideally be PNG or SVG format.
+    - Categories help the system organize the application (e.g., Audio, Video, Office).
+    - Requires 'xdg-utils' package (usually installed by default on Ubuntu).
+    - If no icon is provided (--icon) but the executable is an AppImage,
+      the script will attempt to extract an icon from the AppImage.
+
+EOF
+}
+
+log_info() {
+  echo -e "${BLUE}[INFO]${NC} $1"
+}
+
+log_success() {
+  echo -e "${GREEN}[SUCCESS]${NC} $1"
+}
+
+log_warning() {
+  echo -e "${YELLOW}[WARNING]${NC} $1"
+}
+
+log_error() {
+  echo -e "${RED}[ERROR]${NC} $1" >&2
+}
+
+# Function to detect if a file is an AppImage
+# Checks for the magic bytes at the beginning or the .AppImage extension
+is_appimage() {
+  local file_path="$1"
+  if [[ -f "$file_path" ]]; then
+    # Check for AppImage magic bytes (common for type 2 AppImages)
+    if head -c 8 "$file_path" | xxd -p | grep -q '^4149524f'; then
+      return 0
+    fi
+    # Check for .AppImage extension (case-insensitive)
+    if [[ "$file_path" =~ \.AppImage$ ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Function to extract an icon from an AppImage
+# Sets the global APP_ICON variable if successful
+extract_icon_from_appimage() {
+  local appimage_path="$1"
+  local temp_extract_dir
+  temp_extract_dir=$(mktemp -d -t appimage_extract_XXXXXX)
+  local temp_icon_path=""
+  local extracted_success=false
+
+  log_info "Attempting to extract icon from AppImage: $appimage_path"
+
+  # Check for appimagetool first
+  if command -v appimagetool >/dev/null 2>&1; then
+    log_info "Using appimagetool to extract AppImage..."
+    if appimagetool --appimage-extract "$appimage_path" "$temp_extract_dir" 2>/dev/null; then
+      extracted_success=true
+    else
+      log_warning "appimagetool failed to extract $appimage_path"
+    fi
+  else
+    log_info "appimagetool not found. Checking for unsquashfs (part of squashfs-tools)..."
+    if command -v unsquashfs >/dev/null 2>&1; then
+      log_info "Using unsquashfs to extract AppImage..."
+      # AppImage is often a squashfs image. Extract it.
+      # The -f flag forces overwrite, -n lists files without extracting them first (optional check)
+      # We'll just try to extract the whole thing or look for common paths.
+      if unsquashfs -f -dest "$temp_extract_dir" "$appimage_path" 2>/dev/null; then
+        extracted_success=true
+      else
+        log_warning "unsquashfs failed to extract $appimage_path"
+      fi
+    else
+      log_error "Neither 'appimagetool' nor 'unsquashfs' (from squashfs-tools) is available. Cannot extract AppImage."
+      rm -rf "$temp_extract_dir"
+      return 1
+    fi
+  fi
+
+  if [[ "$extracted_success" == true ]]; then
+    # Look for common icon locations within the extracted directory
+    # Priority: usr/share/icons -> usr/share/pixmaps -> root (e.g., .DirIcon, AppName.png)
+    local icon_paths=(
+      "$temp_extract_dir/usr/share/icons/hicolor/256x256/apps/" # Standard high res
+      "$temp_extract_dir/usr/share/icons/hicolor/128x128/apps/"
+      "$temp_extract_dir/usr/share/icons/hicolor/64x64/apps/"
+      "$temp_extract_dir/usr/share/icons/hicolor/48x48/apps/"
+      "$temp_extract_dir/usr/share/pixmaps/"
+      "$temp_extract_dir/" # Root directory
+    )
+
+    for icon_dir in "${icon_paths[@]}"; do
+      if [[ -d "$icon_dir" ]]; then
+        log_info "Searching for icons in: $icon_dir"
+        # Look for common icon extensions, prioritizing PNG, SVG, then others
+        for ext in png svg xpm jpg jpeg gif; do
+          # Find the first file with this extension
+          temp_icon_path=$(find "$icon_dir" -maxdepth 1 -type f -iname "*.$ext" -print -quit 2>/dev/null)
+          if [[ -n "$temp_icon_path" ]]; then
+            break 2 # Break inner loop and outer loop
+          fi
+        done
+      fi
+    done
+
+    if [[ -n "$temp_icon_path" && -f "$temp_icon_path" ]]; then
+      # Found an icon, copy it to a temporary location for the script to use
+      local final_temp_icon
+      final_temp_icon=$(mktemp --suffix ".${temp_icon_path##*.}") # Preserve extension
+      cp "$temp_icon_path" "$final_temp_icon"
+      APP_ICON="$final_temp_icon"
+      log_success "Successfully extracted icon: $temp_icon_path -> $APP_ICON"
+      # Set a flag to remember to clean up the extracted icon later
+      CLEAN_UP_TEMP_ICON=true
+    else
+      log_warning "No suitable icon found within the extracted AppImage structure."
+    fi
+  else
+    log_error "Failed to extract AppImage contents."
+  fi
+
+  # Always remove the temporary extraction directory
+  rm -rf "$temp_extract_dir"
+}
+
+# --- Argument Parsing ---
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+  -n | --name)
+    APP_NAME="$2"
+    shift 2
+    ;;
+  -e | --exec)
+    APP_EXEC_PATH="$2"
+    shift 2
+    ;;
+  -a | --args)
+    APP_ARGS="$2"
+    shift 2
+    ;;
+  -i | --icon)
+    APP_ICON="$2"
+    shift 2
+    ;;
+  -c | --categories)
+    APP_CATEGORIES="$2"
+    # Check if the last character is not a semicolon and append one
+    if [[ "${APP_CATEGORIES: -1}" != ";" ]]; then
+      APP_CATEGORIES="${APP_CATEGORIES};"
+    fi
+    shift 2
+    ;;
+  --add-to-desktop)
+    ADD_TO_DESKTOP=true
+    shift
+    ;;
+  --remove)
+    REMOVE_ENTRY="$2"
+    INTERACTIVE=false
+    shift 2
+    ;;
+  -h | --help)
+    show_help
+    exit 0
+    ;;
+  *)
+    log_error "Unknown option: $1"
+    show_help
+    exit 1
+    ;;
+  esac
+done
+
+# --- Validation and Interaction ---
+
+if [[ "$INTERACTIVE" == true ]]; then
+  log_info "Starting interactive mode..."
+  echo ""
+
+  if [[ -z "$APP_NAME" ]]; then
+    echo -n "Enter the application name (e.g., 'My App'): "
+    read -r APP_NAME
+  fi
+
+  if [[ -z "$APP_EXEC_PATH" ]]; then
+    echo -n "Enter the full path to the executable file (e.g., '/opt/myapp/app.AppImage'): "
+    read -r APP_EXEC_PATH
+  fi
+
+  if [[ -z "$APP_ARGS" ]]; then
+    echo -n "Enter any command-line arguments to pass to the executable [optional, press Enter to skip]: "
+    read -r APP_ARGS
+  fi
+
+  if [[ -z "$APP_ICON" ]]; then
+    echo -n "Enter the full path to the icon file (PNG/SVG, e.g., '/opt/myapp/icon.png') [optional, press Enter to skip]: "
+    read -r APP_ICON
+    if [[ -z "$APP_ICON" ]]; then
+      log_info "No icon specified. Will attempt to extract from AppImage if applicable."
+    fi
+  fi
+
+  if [[ "$APP_CATEGORIES" == "Utility;" ]]; then # Default value, ask if user wants to change
+    echo -n "Enter categories (comma-separated, e.g., 'AudioVideo;Audio;', optional, press Enter for 'Utility;'): "
+    read -r input_cats
+    if [[ -n "$input_cats" ]]; then
+      APP_CATEGORIES="$input_cats"
+      # Ensure it ends with a semicolon
+      if [[ "${APP_CATEGORIES: -1}" != ";" ]]; then
+        APP_CATEGORIES="${APP_CATEGORIES};"
+      fi
+    fi
+  fi
+
+  if [[ "$ADD_TO_DESKTOP" == false ]]; then
+    echo -n "Do you also want to add an icon to your Desktop folder? (y/N): "
+    read -r yn
+    case $yn in
+    [Yy]*) ADD_TO_DESKTOP=true ;;
+    *) ADD_TO_DESKTOP=false ;;
+    esac
+  fi
+
+  echo ""
+  log_info "Summary of inputs:"
+  echo "  Name: $APP_NAME"
+  echo "  Executable Path: $APP_EXEC_PATH"
+  echo "  Arguments: ${APP_ARGS:-<none>}"
+  echo "  Icon: ${APP_ICON:-<not specified, will try AppImage>}"
+  echo "  Categories: $APP_CATEGORIES"
+  echo "  Add to Desktop: $ADD_TO_DESKTOP"
+  echo ""
+  echo -n "Proceed with creating the shortcut? (y/N): "
+  read -r yn
+  case $yn in
+  [Yy]*) ;;
+  *)
+    log_info "Operation cancelled by user."
+    exit 0
+    ;;
+  esac
+fi
+
+if [[ -n "$REMOVE_ENTRY" ]]; then # This check now works correctly: [[ -n "" ]] is false
+  log_info "Attempting to remove desktop entry for: $REMOVE_ENTRY"
+  # Derive the desktop file name based on the name provided
+  # This is a simplification; ideally, we'd know the exact filename.
+  # xdg-desktop-menu uninstall requires the exact .desktop filename.
+  # Let's try a common pattern derived from the name, including the prefix.
+  CLEAN_NAME=$(echo "$REMOVE_ENTRY" | sed 's/[^a-zA-Z0-9]//g' | tr '[:upper:]' '[:lower:]')
+  DESKTOP_FILE_NAME="app-${CLEAN_NAME}.desktop" # Apply the same prefix logic
+  USER_DESKTOP_DIR="$HOME/.local/share/applications"
+  SYSTEM_DESKTOP_DIR="/usr/share/applications"
+
+  # Try uninstalling from user directory first
+  if [[ -f "$USER_DESKTOP_DIR/$DESKTOP_FILE_NAME" ]]; then
+    log_info "Found user desktop file: $USER_DESKTOP_DIR/$DESKTOP_FILE_NAME"
+    xdg-desktop-menu uninstall --mode user "$DESKTOP_FILE_NAME" || log_warning "Failed to uninstall user desktop entry '$DESKTOP_FILE_NAME' using xdg-desktop-menu."
+    # Also remove the file directly if xdg fails or as a fallback
+    rm -f "$USER_DESKTOP_DIR/$DESKTOP_FILE_NAME"
+    log_success "Removed user desktop entry: $USER_DESKTOP_DIR/$DESKTOP_FILE_NAME"
+  else
+    log_warning "User desktop file $USER_DESKTOP_DIR/$DESKTOP_FILE_NAME not found."
+  fi
+
+  # Try uninstalling from system directory (requires sudo)
+  if [[ -f "$SYSTEM_DESKTOP_DIR/$DESKTOP_FILE_NAME" ]]; then
+    log_info "Found system desktop file: $SYSTEM_DESKTOP_DIR/$DESKTOP_FILE_NAME"
+    # Check if we can run sudo or are root
+    if [[ $EUID -eq 0 ]] || command -v sudo >/dev/null && sudo -v 2>/dev/null; then
+      # Use sudo to run the uninstall command
+      if command -v sudo >/dev/null; then
+        sudo xdg-desktop-menu uninstall --mode system "$DESKTOP_FILE_NAME" || log_warning "Failed to uninstall system desktop entry '$DESKTOP_FILE_NAME' using xdg-desktop-menu."
+        sudo rm -f "$SYSTEM_DESKTOP_DIR/$DESKTOP_FILE_NAME"
+      else
+        # Running as root directly
+        xdg-desktop-menu uninstall --mode system "$DESKTOP_FILE_NAME" || log_warning "Failed to uninstall system desktop entry '$DESKTOP_FILE_NAME' using xdg-desktop-menu."
+        rm -f "$SYSTEM_DESKTOP_DIR/$DESKTOP_FILE_NAME"
+      fi
+      log_success "Removed system desktop entry: $SYSTEM_DESKTOP_DIR/$DESKTOP_FILE_NAME"
+    else
+      log_error "Found system file $SYSTEM_DESKTOP_DIR/$DESKTOP_FILE_NAME but cannot remove it without sudo/root privileges."
+      exit 1
+    fi
+  else
+    log_warning "System desktop file $SYSTEM_DESKTOP_DIR/$DESKTOP_FILE_NAME not found."
+  fi
+
+  # Also try to remove a potential desktop icon from the user's desktop
+  DESKTOP_DIR="${XDG_DESKTOP_DIR:-$HOME/Desktop}"
+  if [[ -f "$DESKTOP_DIR/$DESKTOP_FILE_NAME" ]]; then
+    rm -f "$DESKTOP_DIR/$DESKTOP_FILE_NAME"
+    log_success "Removed desktop icon: $DESKTOP_DIR/$DESKTOP_FILE_NAME"
+  fi
+
+  log_success "Finished attempting to remove entries for '$REMOVE_ENTRY'."
+  exit 0
+fi
+
+# Validate required arguments after interaction
+if [[ -z "$APP_NAME" || -z "$APP_EXEC_PATH" ]]; then
+  log_error "Application name and executable path are required."
+  exit 1
+fi
+
+if [[ ! -f "$APP_EXEC_PATH" ]]; then
+  log_error "Executable file not found: $APP_EXEC_PATH"
+  exit 1
+fi
+
+# --- Icon Extraction Logic ---
+CLEAN_UP_TEMP_ICON=false # Flag to track if we need to clean up the extracted icon
+
+if [[ -z "$APP_ICON" ]]; then
+  # No icon provided, check if the executable path is an AppImage
+  if is_appimage "$APP_EXEC_PATH"; then
+    log_info "Detected AppImage: $APP_EXEC_PATH"
+    extract_icon_from_appimage "$APP_EXEC_PATH"
+    if [[ -n "$APP_ICON" ]]; then
+      log_info "Using extracted icon: $APP_ICON"
+    else
+      log_warning "Could not extract an icon from the AppImage $APP_EXEC_PATH. The application will use a default icon."
+    fi
+  else
+    log_warning "File $APP_EXEC_PATH is not an AppImage, and no icon was provided. The application will use a default icon."
+  fi
+else
+  # An icon path was explicitly provided, validate it
+  if [[ ! -f "$APP_ICON" ]]; then
+    log_error "Icon file not found: $APP_ICON"
+    exit 1
+  fi
+fi
+
+# --- Main Logic ---
+
+# Generate a safe name for the .desktop file
+# Replace spaces and special chars, make lowercase, add a vendor prefix
+DESKTOP_FILE_NAME_BASE=$(echo "$APP_NAME" | sed 's/[^a-zA-Z0-9]/_/g' | tr '[:upper:]' '[:lower:]')
+DESKTOP_FILE_NAME="app-$DESKTOP_FILE_NAME_BASE.desktop"
+log_info "Generated desktop file name: $DESKTOP_FILE_NAME"
+
+# Determine target directory (user-specific)
+TARGET_DIR="$HOME/.local/share/applications"
+mkdir -p "$TARGET_DIR"
+
+# Create temporary directory for the .desktop file
+TMP_DIR=$(mktemp -d -t app_shortcut_XXXXXX)
+DESKTOP_FILE_PATH="$TMP_DIR/$DESKTOP_FILE_NAME"
+
+# Construct the final Exec line combining path and arguments
+FINAL_EXEC_LINE="$APP_EXEC_PATH"
+if [[ -n "$APP_ARGS" ]]; then
+  FINAL_EXEC_LINE="$FINAL_EXEC_LINE $APP_ARGS"
+fi
+
+# Create the .desktop file content
+cat >"$DESKTOP_FILE_PATH" <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=$APP_NAME
+Exec=$FINAL_EXEC_LINE %U
+Terminal=false
+MimeType= # Add relevant MIME types if needed, e.g., text/plain;application/pdf;
+Categories=$APP_CATEGORIES
+Comment=Shortcut created by create_app_shortcut.sh
+EOF
+
+# Add Icon line if provided (either explicitly or extracted)
+if [[ -n "$APP_ICON" ]]; then
+  # Install the icon using xdg-icon-resource
+  # It uses the desktop file name without extension as the icon name
+  # Add a prefix with a dash to satisfy xdg-icon-resource vendor naming requirement
+  # Derive the icon name from the original app name base, not the prefixed desktop name
+  ICON_NAME_FOR_XDG="app-$DESKTOP_FILE_NAME_BASE" # e.g., app-bar (using the original base)
+  log_info "Installing icon: $APP_ICON as $ICON_NAME_FOR_XDG"
+  if [[ "$APP_ICON" == *.svg ]]; then
+    # Create the local scalable icons directory
+    mkdir -p ~/.local/share/icons/hicolor/scalable/apps/
+
+    # Copy the file and rename it to the ICON_NAME_FOR_XDG so the .desktop file finds it
+    cp "$APP_ICON" "$HOME/.local/share/icons/hicolor/scalable/apps/$ICON_NAME_FOR_XDG.svg"
+
+    # Force a refresh of the icon cache
+    gtk-update-icon-cache ~/.local/share/icons/hicolor -t &>/dev/null || true
+    # Then use the filename (without extension) in the .desktop file
+  else
+    xdg-icon-resource install --noupdate --size 256 --context apps "$APP_ICON" "$ICON_NAME_FOR_XDG"
+  fi
+  # Add the Icon line to the .desktop file after creation
+  sed -i "s/\[Desktop Entry\]/\[Desktop Entry\]\nIcon=$ICON_NAME_FOR_XDG/" "$DESKTOP_FILE_PATH"
+  # Debug: Print the content of the modified .desktop file to confirm the icon name
+  log_info "Content of the generated .desktop file ($DESKTOP_FILE_PATH):"
+  cat "$DESKTOP_FILE_PATH"
+fi
+
+# Install the desktop entry using xdg-desktop-menu
+log_info "Installing desktop entry: $DESKTOP_FILE_PATH"
+xdg-desktop-menu install --noupdate "$DESKTOP_FILE_PATH"
+
+# Update the desktop database (optional, often done automatically)
+# This might trigger kbuildsycoca if KDE is present
+if command -v update-desktop-database >/dev/null 2>&1; then
+  log_info "Updating desktop database..."
+  update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+  log_info "Running kbuildsycoca5..."
+  kbuildsycoca5 --nogui 2>/dev/null || true
+elif command -v kbuildsycoca4 >/dev/null 2>&1; then
+  log_info "Running kbuildsycoca4..."
+  kbuildsycoca4 --nogui 2>/dev/null || true
+fi
+
+log_success "Desktop entry '$APP_NAME' has been created and added to the system menu/search."
+
+# --- Optional: Add to Desktop Folder ---
+
+if [[ "$ADD_TO_DESKTOP" == true ]]; then
+  DESKTOP_DIR="${XDG_DESKTOP_DIR:-$HOME/Desktop}"
+  if [[ ! -d "$DESKTOP_DIR" ]]; then
+    log_warning "Desktop directory '$DESKTOP_DIR' does not exist. Cannot add icon there."
+  else
+    FINAL_DESKTOP_PATH="$DESKTOP_DIR/$DESKTOP_FILE_NAME"
+    # Copy the generated .desktop file to the Desktop
+    cp "$DESKTOP_FILE_PATH" "$FINAL_DESKTOP_PATH"
+    # Make it executable so it can be launched
+    chmod +x "$FINAL_DESKTOP_PATH"
+
+    # On many systems, newly created .desktop files on the desktop might need a trust flag
+    # or might be blocked for security reasons. We warn the user.
+    if command -v gio >/dev/null 2>&1; then
+      # Try to set the trusted flag using gio (part of glib)
+      gio set "$FINAL_DESKTOP_PATH" meta:trusted true 2>/dev/null || log_warning "Could not automatically trust the desktop icon '$FINAL_DESKTOP_PATH'. You might need to right-click it, go to Properties, and allow launching/trusting."
+    else
+      log_warning "New desktop icon '$FINAL_DESKTOP_PATH' might require manual trust/setup by right-clicking -> Properties -> Allow Launching/Trust."
+    fi
+
+    log_success "Desktop icon created: $FINAL_DESKTOP_PATH"
+  fi
+fi
+
+# --- Cleanup ---
+
+# Cleanup temporary .desktop file directory
+rm -rf "$TMP_DIR"
+
+# Cleanup temporary extracted icon file if it was created
+if [[ "$CLEAN_UP_TEMP_ICON" == true && -n "$APP_ICON" && "$APP_ICON" =~ ^/tmp/app_shortcut_ ]]; then
+  rm -f "$APP_ICON"
+  log_info "Cleaned up temporary icon file: $APP_ICON"
+fi
+
+log_info "Process completed. '$APP_NAME' should now appear in your application menu/search."
+if [[ "$ADD_TO_DESKTOP" == true ]]; then
+  log_info "An icon was also placed on your Desktop if the folder was accessible."
+fi
+log_info "You might need to log out and back in for all changes to take effect, especially for the menu."
+
+# Remember to remove 'set -x' from the top of the script after testing!

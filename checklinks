@@ -1,0 +1,385 @@
+#!/bin/bash
+
+# Script: fast_file_search.sh
+# Purpose: Efficiently search for multiple substrings in filenames within a directory.
+#          Builds an index of filenames once, then searches the index for each substring.
+#          Much faster than running find for each substring individually.
+#          Can read input from a file or stdin (pipe).
+
+set -e # Exit on any error
+
+show_help() {
+  cat <<EOF
+Usage: $0 [OPTIONS] [input_file]
+
+Searches for substrings (e.g., IDs) from an input file or stdin within a directory structure.
+Builds an index of filenames once for efficiency.
+
+OPTIONS:
+    -d, --directory PATH           Directory to search (default: current directory .)
+    -o, --output-mode MODE         Output mode: 'found', 'notfound', 'both', 'matchedlines', 'nonmatchedlines' (default: 'both')
+    -s, --start-pos N              Start character position in each line of input (default: 0)
+    -l, --length N                 Number of characters to extract from each line (default: full line)
+    -r, --recursive                Search recursively (default: true, use -n to disable)
+    -n, --non-recursive            Do not search subdirectories (only top level of -d)
+    -O, --output-matches-file PATH File to write only the input lines that had matches
+    -N, --no-output-matches-file PATH File to write only the input lines that had no matches
+    -S, --substrings               Output substrings
+    -i, --info                     Show summary information at the end
+    -h, --help                     Show this help message
+
+ARGUMENTS:
+    input_file                     File containing substrings (one per line) to search for.
+                                   If omitted, reads from standard input (stdin).
+
+EXAMPLES:
+    # Search current directory for substrings in file.txt
+    $0 file.txt
+
+    # Search /home/user/Downloads for substrings in file.txt, non-recursively
+    $0 -d /home/user/Downloads -n file.txt
+
+    # Search for first 5 characters of each line in file.txt, recursively
+    $0 -s 0 -l 5 file.txt
+
+    # Pipe substrings to the script
+    echo -e "main\ncheck\nnonexistent" | $0 -d /some/path
+
+    # Write only matching input lines to a file
+    $0 -O matches_only.txt file.txt
+
+    # Output only matching input lines to console
+    $0 -o matchedlines file.txt
+
+NOTES:
+    - The directory is scanned ONCE to build an index of filenames.
+    - Each substring from the input is searched against this index.
+    - This is much faster than scanning the directory for each substring.
+    - Uses 'find' to build the index. Ensure 'find' is available.
+EOF
+}
+
+# Default values
+SEARCH_DIR="."
+OUTPUT_MODE="both"
+START_POS=0
+LENGTH=0 # 0 means full line
+INPUT_FILE=""
+RECURSIVE=true
+OUTPUT_MATCHES_FILE=""
+NO_OUTPUT_MATCHES_FILE=""
+OUTPUT_SUBSTRINGS=false
+SHOW_INFO=false # New flag for summary
+OUTPUT_SUBSTRINGS_FILE=""
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+  -d | --directory)
+    SEARCH_DIR="$2"
+    shift 2
+    ;;
+  -o | --output-mode)
+    OUTPUT_MODE="$2"
+    shift 2
+    ;;
+  -s | --start-pos)
+    START_POS="$2"
+    shift 2
+    ;;
+  -l | --length)
+    LENGTH="$2"
+    shift 2
+    ;;
+  -r | --recursive)
+    RECURSIVE=true
+    shift
+    ;;
+  -n | --non-recursive)
+    RECURSIVE=false
+    shift
+    ;;
+  -O | --output-matches-file)
+    OUTPUT_MATCHES_FILE="$2"
+    shift 2
+    ;;
+  -N | --no-output-matches-file)
+    NO_OUTPUT_MATCHES_FILE="$2"
+    shift 2
+    ;;
+  -S | --substrings)
+    OUTPUT_SUBSTRINGS=true
+    shift
+    ;;
+  -i | --info)
+    SHOW_INFO=true
+    shift
+    ;;
+  -h | --help)
+    show_help
+    exit 0
+    ;;
+  -*)
+    echo "Error: Unknown option $1" >&2
+    show_help
+    exit 1
+    ;;
+  *)
+    if [[ -z "$INPUT_FILE" ]]; then
+      INPUT_FILE="$1"
+    else
+      echo "Error: Unexpected argument: $1" >&2
+      show_help
+      exit 1
+    fi
+    shift
+    ;;
+  esac
+done
+
+# Check if input file exists or if we are reading from stdin
+if [[ -n "$INPUT_FILE" ]]; then
+  if [[ ! -f "$INPUT_FILE" ]]; then
+    echo "Error: Input file '$INPUT_FILE' not found." >&2
+    exit 1
+  fi
+  INPUT_SOURCE="$INPUT_FILE"
+else
+  # No file provided, read from stdin
+  INPUT_SOURCE="/dev/stdin"
+  echo "Reading input from stdin..." >&2
+fi
+
+if [[ ! -d "$SEARCH_DIR" ]]; then
+  echo "Error: Search directory '$SEARCH_DIR' not found." >&2
+  exit 1
+fi
+
+# Updated validation to include 'matchedlines'
+if [[ ! "$OUTPUT_MODE" =~ ^(found|notfound|both|matchedlines|nonmatchedlines)$ ]]; then
+  echo "Error: Invalid output mode '$OUTPUT_MODE'. Use 'found', 'notfound', 'both', 'matchedlines', or 'nonmatchedlines'." >&2
+  exit 1
+fi
+
+# Validate START_POS and LENGTH
+if ! [[ "$START_POS" =~ ^[0-9]+$ ]] || [[ "$START_POS" -lt 0 ]]; then
+  echo "Error: Start position must be a non-negative integer." >&2
+  exit 1
+fi
+
+if ! [[ "$LENGTH" =~ ^[0-9]+$ ]] || [[ "$LENGTH" -lt 0 ]]; then
+  echo "Error: Length must be a non-negative integer." >&2
+  exit 1
+fi
+
+# Validate OUTPUT_MATCHES_FILE path if provided
+if [[ -n "$OUTPUT_MATCHES_FILE" ]]; then
+  # Check if the parent directory exists
+  OUTPUT_DIR=$(dirname "$OUTPUT_MATCHES_FILE")
+  if [[ ! -d "$OUTPUT_DIR" ]]; then
+    echo "Error: Parent directory for output file '$OUTPUT_MATCHES_FILE' does not exist." >&2
+    exit 1
+  fi
+  # Check if the file path itself is valid (e.g., not pointing to an existing directory)
+  if [[ -d "$OUTPUT_MATCHES_FILE" ]]; then
+    echo "Error: Output file path '$OUTPUT_MATCHES_FILE' points to an existing directory." >&2
+    exit 1
+  fi
+fi
+
+#echo "Building index of files in '$SEARCH_DIR' (recursive: $RECURSIVE)..."
+# Build index of full paths and basenames separately for matching and output
+INDEX_FILE_PATHS=$(mktemp)
+INDEX_FILE_BASENAMES=$(mktemp)
+OUTPUT_SUBSTRINGS_FILE=$(mktemp)
+
+# Use fd/fdfind if available, otherwise fall back to find
+if command -v fdfind >/dev/null 2>&1; then
+  FD_CMD="fdfind"
+elif command -v fd >/dev/null 2>&1; then
+  FD_CMD="fd"
+else
+  FD_CMD="" # Indicate fd is not available
+  echo "fdfind not found. Install"
+  exit 1
+fi
+
+# Use fdfind's built-in formatting to get basenames directly
+fdfind -t f --format '{/}' . "$SEARCH_DIR" >"$INDEX_FILE_BASENAMES"
+
+# Count total files in the index
+TOTAL_INDEXED_FILES=$(wc -l <"$INDEX_FILE_BASENAMES")
+
+#echo "Index built. Found $(wc -l <"$INDEX_FILE_BASENAMES") files."
+
+# Temporary files for results
+FOUND_FILE=$(mktemp)
+NOT_FOUND_FILE=$(mktemp)
+MATCHING_INPUTS_FILE=$(mktemp) # New temporary file to store matching input lines
+NON_MATCHING_INPUTS_FILE=$(mktemp)
+
+set +e
+# Count total non-blank input lines *before* processing
+TOTAL_INPUT_LINES=0
+# Use a temporary file to store non-blank lines from the input source
+TEMP_INPUT_FILE=$(mktemp)
+while IFS= read -r line || [ -n "$line" ]; do # Handle last line without newline
+  if [[ -n "$line" ]]; then                   # Only add non-empty lines
+    echo "$line" >>"$TEMP_INPUT_FILE"
+    ((TOTAL_INPUT_LINES++))
+  fi
+done <"$INPUT_SOURCE"
+INPUT_SOURCE=$TEMP_INPUT_FILE
+set -e
+
+print_duplicate_line_count() {
+  awk '
+    {
+        # Trim leading and trailing whitespace
+        gsub(/^[ \t]+|[ \t]+$/, "", $0)
+        # Skip empty lines after trimming
+        if (length($0) > 0) {
+            # Increment count for this line
+            count[$0]++
+            # Store the order of first appearance if not seen before
+            if (count[$0] == 1) {
+                order[++num_unique] = $0
+            }
+        }
+    }
+    END {
+        # Count how many unique lines appeared more than once
+        num_duplicate_lines = 0
+        for (i = 1; i <= num_unique; i++) {
+            line = order[i]
+            if (count[line] > 1) {
+                num_duplicate_lines++
+            }
+        }
+        # Print the count of lines that appeared more than once
+        print "Duplicate Lines = " num_duplicate_lines
+        # Optionally, print the actual duplicate lines afterwards
+        # for (i = 1; i <= num_unique; i++) {
+        #     line = order[i]
+        #     if (count[line] > 1) {
+        #         print line
+        #     }
+        # }
+    }'
+}
+
+#print_duplicate_line_count <"$INPUT_FILE"
+
+# TODO: Add regex substring extraction also
+# Read the input source (file or stdin) line by line
+while IFS= read -r line || [ -n "$line" ]; do # Handle last line without newline
+  # Extract the substring based on start_pos and length
+  if [[ "$LENGTH" -eq 0 ]]; then
+    # Use full line
+    substring="${line:$START_POS:10000}"
+  else
+    # Extract substring: ${string:start:length}
+    # Bash arrays are 0-indexed, so start_pos is correct.
+    # Length is number of characters to extract.
+    substring="${line:$START_POS:$LENGTH}"
+  fi
+  echo "$substring" >>"$OUTPUT_SUBSTRINGS_FILE"
+
+  # Check if substring is empty after extraction
+  if [[ -z "$substring" ]]; then
+    # If substring is empty, treat as not found
+    echo "$line" >>"$NOT_FOUND_FILE"
+    continue
+  fi
+
+  # Use grep, but temporarily disable 'set -e' for this command
+  # because grep returning 1 (no matches) is normal, not an error for the script.
+  set +e # Temporarily disable exit on error
+  matching_basenames=$(grep -F -i "$substring" "$INDEX_FILE_BASENAMES")
+  grep_exit_code=$? # Capture the exit code of grep
+  set -e            # Re-enable exit on error
+
+  if [[ $grep_exit_code -eq 0 ]]; then
+    # If grep found matches (exit code 0), process them
+    # Print the original line to the found file (for 'found' and 'both' modes)
+    echo "$line" >>"$FOUND_FILE"
+    # Add the original input line to the matching inputs list (for 'matchedlines' mode and -O option)
+    echo "$line" >>"$MATCHING_INPUTS_FILE"
+  else
+    # If grep did not find matches (exit code 1) or failed otherwise (exit code > 1)
+    if [[ $grep_exit_code -ne 1 ]]; then
+      # Exit code was not 1 (not just "no matches"), so it was a real error
+      echo "ERROR: grep failed with exit code $grep_exit_code while searching for '$substring'." >&2
+      exit 1
+    fi
+    # Exit code was 1 ("no matches"), treat as not found
+    echo "$line" >>"$NOT_FOUND_FILE"
+    echo "$line" >>"$NON_MATCHING_INPUTS_FILE"
+  fi
+done <"$INPUT_SOURCE" # Read from the determined source
+
+# Count matches and non-matches
+# Count unique matching input lines from the FOUND_FILE (every other line starting from line 1)
+MATCHED_INPUT_COUNT=$(wc -l <"$FOUND_FILE")
+NOT_FOUND_COUNT=$(wc -l <"$NOT_FOUND_FILE")
+SKIPPED_COUNT=$((TOTAL_INPUT_LINES - MATCHED_INPUT_COUNT - NOT_FOUND_COUNT))
+
+# Count unique files found from the FOUND_FILE (every other line starting from line 2)
+FOUND_FILES_LIST=$(awk 'NR % 2 == 0' "$FOUND_FILE" | sed 's/^    //' | sort -u)
+UNIQUE_FOUND_FILES_COUNT=$(echo "$FOUND_FILES_LIST" | wc -l)
+
+# Output results based on mode
+case "$OUTPUT_MODE" in
+"found")
+  cat "$FOUND_FILE"
+  ;;
+"notfound")
+  cat "$NOT_FOUND_FILE"
+  ;;
+"matchedlines")
+  cat "$MATCHING_INPUTS_FILE"
+  ;;
+"nonmatchedlines")
+  cat "$NON_MATCHING_INPUTS_FILE"
+  ;;
+"both")
+  echo "===== Input Lines with matches: $MATCHED_INPUT_COUNT ===== "
+  cat "$FOUND_FILE"
+  echo
+  echo "===== Input Lines without matches: $NOT_FOUND_COUNT ====="
+  cat "$NOT_FOUND_FILE"
+  echo "Original Input Lines = $TOTAL_INPUT_LINES, Input Lines Matched = $MATCHED_INPUT_COUNT, Input Lines Not Found = $NOT_FOUND_COUNT"
+  ;;
+esac
+
+# If an output file for matches only was specified, write the matching inputs to it
+if [[ -n "$OUTPUT_MATCHES_FILE" ]]; then
+  cat "$MATCHING_INPUTS_FILE" >"$OUTPUT_MATCHES_FILE"
+  echo "Matching input lines written to: $OUTPUT_MATCHES_FILE"
+fi
+
+if [[ -n "$NO_OUTPUT_MATCHES_FILE" ]]; then
+  cat "$NON_MATCHING_INPUTS_FILE" >"$NO_OUTPUT_MATCHES_FILE"
+  echo "Non-Matching input lines written to: $NO_OUTPUT_MATCHES_FILE"
+fi
+
+if [[ "$OUTPUT_SUBSTRINGS" = true ]]; then
+  cat "$OUTPUT_SUBSTRINGS_FILE"
+fi
+
+# Show summary info if requested
+if [[ "$SHOW_INFO" == true ]]; then
+  echo
+  echo "===== Summary ====="
+  echo "Total input lines processed: $TOTAL_INPUT_LINES"
+  echo "Input lines with matches: $MATCHED_INPUT_COUNT"
+  echo "Input lines without matches: $NOT_FOUND_COUNT"
+  echo "Lines skipped (e.g., blank): $SKIPPED_COUNT"
+  echo "Total files scanned in directory: $TOTAL_INDEXED_FILES"
+  echo "Unique files matched by input lines: $UNIQUE_FOUND_FILES_COUNT"
+  echo "Matched Input Lines / Unmatched Input Lines / Total Files Scanned / Total Input Lines: $MATCHED_INPUT_COUNT / $NOT_FOUND_COUNT / $TOTAL_INDEXED_FILES / $TOTAL_INPUT_LINES"
+fi
+
+# Cleanup
+rm -f "$INDEX_FILE_PATHS" "$INDEX_FILE_BASENAMES" "$FOUND_FILE" "$NOT_FOUND_FILE" "$MATCHING_INPUTS_FILE" "$NON_MATCHING_INPUTS_FILE" "$OUTPUT_SUBSTRINGS_FILE"
+
+#echo "Search completed."
